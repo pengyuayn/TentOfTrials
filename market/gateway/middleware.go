@@ -36,12 +36,12 @@ package gateway
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -100,6 +100,28 @@ func (rw *responseWriter) Write(b []byte) (int, error) {
 	}
 	rw.body.Write(b)
 	return rw.ResponseWriter.Write(b)
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	writer      *gzip.Writer
+	wroteHeader bool
+}
+
+func (rw *gzipResponseWriter) WriteHeader(code int) {
+	if rw.wroteHeader {
+		return
+	}
+	rw.wroteHeader = true
+	rw.Header().Del("Content-Length")
+	rw.ResponseWriter.WriteHeader(code)
+}
+
+func (rw *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !rw.wroteHeader {
+		rw.WriteHeader(http.StatusOK)
+	}
+	return rw.writer.Write(b)
 }
 
 // ---------------------------------------------------------------------------
@@ -277,8 +299,8 @@ func RateLimitMiddleware(ratePerSecond float64, burst int) func(http.Handler) ht
 
 			if !allowed {
 				writeJSON(w, http.StatusTooManyRequests, map[string]interface{}{
-					"error":   "rate_limit_exceeded",
-					"message": "Too many requests. Please slow down.",
+					"error":       "rate_limit_exceeded",
+					"message":     "Too many requests. Please slow down.",
 					"retry_after": reset - time.Now().Unix(),
 				})
 				return
@@ -364,18 +386,45 @@ func TimeoutMiddleware(timeout time.Duration) func(http.Handler) http.Handler {
 // CompressMiddleware compresses responses using gzip if the client supports it.
 func CompressMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		if !clientAcceptsGzip(r.Header.Get("Accept-Encoding")) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// TODO: Implement gzip response compression
-		next.ServeHTTP(w, r)
+
+		gzipWriter := gzip.NewWriter(w)
+		defer gzipWriter.Close()
+
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Del("Content-Length")
+
+		next.ServeHTTP(&gzipResponseWriter{
+			ResponseWriter: w,
+			writer:         gzipWriter,
+		}, r)
 	})
 }
 
 // ---------------------------------------------------------------------------
 // HELPERS
 // ---------------------------------------------------------------------------
+
+func clientAcceptsGzip(header string) bool {
+	for _, encoding := range strings.Split(header, ",") {
+		encoding = strings.TrimSpace(strings.ToLower(encoding))
+		parts := strings.Split(encoding, ";")
+		if strings.TrimSpace(parts[0]) != "gzip" {
+			continue
+		}
+		for _, parameter := range parts[1:] {
+			if strings.TrimSpace(parameter) == "q=0" || strings.TrimSpace(parameter) == "q=0.0" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
 
 func getClientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
